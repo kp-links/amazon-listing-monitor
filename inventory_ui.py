@@ -13,6 +13,8 @@ GCS FUSE 上の在庫スナップショット Parquet を読み、
   * 読み取り専用。書き戻し（対応済チェック等）は Phase4
   * 計算はしない。表示するのはスナップショットの生値と bot の算出値のみ
     （指標の一本化は Phase2。ここで独自計算を足すと並行計算の再生産になる）
+    例外: ⑤FBA納品振り分け（担当者が納品数を決める計算。ロジックは
+    fba_allocation.py に分離し、束ね方・構成数は inventory_alert と同じ正本を使う）
 
 起動（Cloud Run サービス）:
   streamlit run inventory_ui.py --server.port=8080 --server.address=0.0.0.0
@@ -435,7 +437,7 @@ _ALL_COLS = ["商品名", "サイズ", "ASIN", "SKU",
 
 
 def _render_brand(b: pd.DataFrame, bkey: str) -> None:
-    """1ブランド分の画面（サマリ→①アラート→②v2ビュー→③推移→④賞味期限）。widget keyはブランド別。"""
+    """1ブランド分の画面（サマリ→①アラート→②v2ビュー→③推移→④賞味期限→⑤FBA納品振り分け）。widget keyはブランド別。"""
     dates = sorted(b["日付"].unique())
     latest = dates[-1]
     today = b[b["日付"] == latest]
@@ -479,6 +481,7 @@ def _render_brand(b: pd.DataFrame, bkey: str) -> None:
 
     _render_trend(b, bkey)
     _render_expiry(today, bkey)
+    _render_fba_alloc(bkey)
 
 
 def _render_snapshot_table(today: pd.DataFrame, bkey: str) -> None:
@@ -981,6 +984,249 @@ def _render_expiry(today: pd.DataFrame, bkey: str) -> None:
                        "『次のアクション』は閾値ベースの機械的提案で、最終判断は人が行う。")
 
 
+# ── ⑤ FBA納品振り分け（担当要望 2026-12・計算は fba_allocation.py に分離）────────
+# 在庫・販売はフォーマットv2のライブ値（②と同じ読み取り）。束ね方とバラ換算は
+# 🧩SKUマスタdraft（inventory_alert.load_sku_master が正本）。本セクションからの
+# 書き込みは無い（納品予定数の入力は画面内のみ・保存しない）。
+# 納品中の数量は SP-API のFBA在庫サマリ（monitor.get_fba_inventory）から取り、
+# 受領されると自動で消える。SP-API の認証が無い環境では手入力に切り替える。
+@st.cache_data(ttl=600)
+def _load_alloc_master() -> dict:
+    from inventory_alert import load_sku_master
+    from inventory_snapshot import _token
+    return load_sku_master(_token())
+
+
+@st.cache_data(ttl=600)
+def _load_fba_inbound() -> dict:
+    """{ASIN: 納品中の数}。認証の有無は呼び出し側で見る（None をキャッシュしない）。"""
+    from monitor import get_fba_inventory
+    from sales30d import lwa_token
+    _, detail = get_fba_inventory(lwa_token())
+    if not detail:   # get_fba_inventory は失敗を空で返す＝0扱いにせず失敗として扱う
+        raise RuntimeError("FBA在庫サマリが0件（SP-API応答なし）")
+    return {a: d.get("inbound", 0) for a, d in detail.items()}
+
+
+def _alloc_fmt(frame: pd.DataFrame, month_cols, int_cols):
+    fmt = {c: "{:.2f}" for c in month_cols if c in frame.columns}
+    fmt.update({c: "{:,.0f}" for c in int_cols if c in frame.columns})
+    return frame.style.format(fmt, na_rep="")
+
+
+def _render_fba_alloc(bkey: str) -> None:
+    import fba_allocation as fa
+
+    st.subheader("⑤ FBA納品振り分け（在庫月数の判定 → 納品予定数の振り分け）")
+    if not (_SRC_SHEET and _UI_BRAND and bkey == _UI_BRAND):
+        st.info("SALES_SHEET_ID / UI_BRAND が未設定のため、この環境では無効です")
+        return
+    try:
+        v2, issues = _load_v2_live(bkey)
+        master = _load_alloc_master() if bkey == "labo" else {}
+    except Exception as e:  # noqa: BLE001 — fail-loud: 誤った在庫で計算しない
+        st.error(f"在庫データの読み込みに失敗しました: {_err(e)}")
+        return
+    if issues:
+        st.error("列ズレの可能性があるため計算を止めています: " + " ／ ".join(issues))
+        return
+    need_cols = ["商品名", "サイズ", "ASIN", "SKU", "FBA在庫", "ココ在庫",
+                 "シート販売数(Amazon)"]
+    missing = [c for c in need_cols if c not in v2.columns]
+    if missing:
+        st.error("必要な列が見つかりません: " + "・".join(missing))
+        return
+
+    src = v2.copy()
+    if "SKU全体コメント" in src.columns:   # 在庫アラートbotと同じく終売SKUは対象外
+        src = src[~src["SKU全体コメント"].astype(str).str.contains("終売", na=False)]
+    for c in ("FBA在庫", "ココ在庫", "シート販売数(Amazon)"):
+        src[c] = pd.to_numeric(src[c], errors="coerce")
+    src = src.reset_index(drop=True)
+    dup_sku = src["SKU"][src["SKU"].duplicated()].unique().tolist()
+    if dup_sku:   # 重複行をそのまま配ると在庫・販売を二重に数える
+        st.error("同じSKUが複数行あるため計算を止めています: " + "・".join(dup_sku[:10]))
+        return
+
+    # ── 設定 ──
+    with st.expander("⚙️ 判定と目標の設定", expanded=False):
+        s1, s2, s3, s4 = st.columns(4)
+        need_m = s1.number_input("判定しきい値（ヶ月）", 0.5, 12.0, fa.NEED_MONTHS, 0.1,
+                                 key=f"al_need_{bkey}")
+        lo = s2.number_input("目標幅の下限（ヶ月）", 0.5, 24.0, fa.TARGET_LO, 0.1,
+                             key=f"al_lo_{bkey}")
+        hi = s3.number_input("目標幅の上限（ヶ月）", 0.5, 24.0, fa.TARGET_HI, 0.1,
+                             key=f"al_hi_{bkey}")
+        unit = s4.selectbox("納品数の丸め単位", [1, 5, 10], index=2, key=f"al_unit_{bkey}")
+    if hi < lo:
+        st.error("目標幅の上限が下限より小さくなっています")
+        return
+
+    # ── 納品中 ──
+    inbound_auto: dict | None = None
+    _manual_msg = ("下の表の『納品中』に手入力してください（未入力のままだと、"
+                   "納品済みの商品にも『在庫納品必要』が出ます）。")
+    if not os.environ.get("SPAPI_REFRESH_TOKEN"):
+        st.warning("納品中の数量を自動取得できない環境です。" + _manual_msg)
+    else:
+        try:
+            inbound_auto = _load_fba_inbound()
+        except Exception as e:  # noqa: BLE001 — 認証系の例外文は画面に出さない（型名のみ）
+            st.warning("納品中の数量の自動取得に失敗しました"
+                       f"（{type(e).__name__}）。" + _manual_msg)
+    src["納品中"] = 0.0
+    if inbound_auto is not None:
+        asins = src["ASIN"].astype(str)
+        dup = asins[asins.duplicated(keep=False) & asins.ne("")]
+        for i, a in enumerate(asins):
+            if a and a not in set(dup):
+                src.at[i, "納品中"] = float(inbound_auto.get(a, 0) or 0)
+        if not dup.empty:   # ASIN単位の値をどの行に付けるか決められない＝付けない
+            st.warning("同じASINが複数行にあるため、納品中を反映していない行があります: "
+                       + "・".join(sorted(set(dup))))
+    else:
+        with st.expander("✏️ 納品中の数量を入力（SKUの個数・保存されません）"):
+            ed = st.data_editor(
+                src[["SKU", "商品名", "サイズ", "FBA在庫", "納品中"]], hide_index=True,
+                key=f"al_inb_{bkey}", num_rows="fixed",
+                disabled=["SKU", "商品名", "サイズ", "FBA在庫"],
+                column_config={"納品中": st.column_config.NumberColumn(
+                    min_value=0, step=1, format="%d")})
+            src["納品中"] = pd.to_numeric(ed["納品中"], errors="coerce").fillna(0).values
+
+    def _n(v):
+        return 0.0 if pd.isna(v) else float(v)
+
+    skus = [fa.Sku(sku=str(r["SKU"]), product=str(r["商品名"]), size=str(r["サイズ"]),
+                   asin=str(r["ASIN"]), fba=_n(r["FBA在庫"]), inbound=_n(r["納品中"]),
+                   warehouse=_n(r["ココ在庫"]),
+                   sales30=None if pd.isna(r["シート販売数(Amazon)"])
+                   else float(r["シート販売数(Amazon)"]))
+            for _, r in src.iterrows()]
+    products = fa.group_skus(skus, master)
+    for p in products:   # 専用製造品は同名の通常品と見分けられるようサイズを添える
+        if p.dedicated:
+            p.name = f"{p.name}（{p.skus[0].size}・専用）"
+    cap = (lo + hi) / 2
+
+    # ── 判定（全商品）──
+    rows = []
+    for p in products:
+        short = p.short_skus(need_m)
+        tm = p.total_months()
+        memo = []
+        if tm is not None and tm < need_m:
+            memo.append("倉庫を含めても不足＝製造発注を確認")
+        if any(s.sells and s.have <= 0 for s in p.skus):
+            memo.append("欠品中のSKUあり（販売実績が少なく出ている可能性）")
+        if any(s.mult_guessed for s in p.skus) and len(p.skus) > 1:
+            memo.append("セットの入数をサイズ表記から推定（SKUマスタ未登録）")
+        if p.dedicated:
+            memo.append("専用製造品（他サイズと融通しない）")
+        if p.blocked:
+            memo.append(p.blocked)
+        rows.append({
+            "_key": p.key, "判定": p.status(need_m), "商品名": p.name,
+            "SKU数": len(p.skus), "最小在庫月数": p.min_months(),
+            f"{need_m:g}ヶ月未満のサイズ": "・".join(s.size for s in short),
+            "全体在庫月数(FBA+倉庫)": tm,
+            "倉庫在庫(バラ換算)": p.warehouse_units(),
+            "推奨納品数(バラ換算)": p.need_units(cap) if short else None,
+            "注記": " ／ ".join(memo)})
+    judge = pd.DataFrame(rows)
+    order = {fa.NEED_LABEL: 0, fa.UNKNOWN_LABEL: 1, fa.OK_LABEL: 2}
+    judge = judge.sort_values(["判定", "最小在庫月数"], key=lambda s: (
+        s.map(order) if s.name == "判定" else s), na_position="last")
+    n_need = int((judge["判定"] == fa.NEED_LABEL).sum())
+    c1, c2, c3 = st.columns(3)
+    c1.metric("🔴 在庫納品必要", n_need)
+    c2.metric("✅ 納品不要", int((judge["判定"] == fa.OK_LABEL).sum()))
+    c3.metric("⚪ 判定不可", int((judge["判定"] == fa.UNKNOWN_LABEL).sum()))
+    jview = judge.drop(columns=["_key"])
+    jsty = _alloc_fmt(jview, ["最小在庫月数", "全体在庫月数(FBA+倉庫)"],
+                      ["SKU数", "倉庫在庫(バラ換算)", "推奨納品数(バラ換算)"])
+    jsty = _cellmap(jsty, lambda v: _bg("#ffe0e0", "font-weight:600")
+                    if v == fa.NEED_LABEL else "", ["判定"])
+    st.dataframe(jsty, use_container_width=True, hide_index=True,
+                 column_config=_pin_cols(["判定", "商品名"]),
+                 height=min(600, 60 + 36 * max(1, len(jview))))
+    st.caption(
+        f"在庫月数 =（FBA在庫＋納品中）÷ 直近30日のAmazon販売数。いずれかのサイズが"
+        f" {need_m:g}ヶ月未満なら商品全体を『在庫納品必要』とします。"
+        f"推奨納品数 = 全サイズを {cap:.1f}ヶ月まで埋めるのに要る数（バラ換算）。"
+        "FBA在庫・販売数は在庫管理シートのライブ値（10分キャッシュ）。"
+        "在庫アラートbotのFBA納品推奨（目標45日）とは別の計算です。")
+
+    if n_need == 0:
+        st.success("在庫納品が必要な商品はありません")
+        return
+
+    # ── 納品予定数の入力（在庫納品必要の商品のみ）──
+    st.markdown("**納品予定数を入力（バラ換算の総数・保存されません）**")
+    inp = judge[judge["判定"] == fa.NEED_LABEL][
+        ["_key", "商品名", "最小在庫月数", "倉庫在庫(バラ換算)", "推奨納品数(バラ換算)"]].copy()
+    # 初期値 = 推奨納品数と倉庫在庫の小さい方（今すぐ出せる範囲の推奨）
+    inp["納品予定数"] = inp[["推奨納品数(バラ換算)", "倉庫在庫(バラ換算)"]].min(
+        axis=1).fillna(0).clip(lower=0).astype(int)
+    edited = st.data_editor(
+        inp, hide_index=True, num_rows="fixed",
+        key=f"al_plan_{bkey}_{need_m}_{lo}_{hi}",
+        disabled=[c for c in inp.columns if c != "納品予定数"],
+        column_config={
+            "_key": None,
+            "最小在庫月数": st.column_config.NumberColumn(format="%.2f"),
+            "納品予定数": st.column_config.NumberColumn(min_value=0, step=1, format="%d"),
+        },
+        height=min(480, 60 + 36 * max(1, len(inp))))
+    st.caption("初期値は、推奨納品数と倉庫在庫のうち少ない方です。"
+               "2個セットを1つ送るとバラ2個分を使う数え方です。")
+    plan = {k: int(v) if not pd.isna(v) else 0
+            for k, v in zip(edited["_key"], edited["納品予定数"])}
+
+    # ── 振り分け結果 ──
+    out, warns = [], []
+    by_key = {p.key: p for p in products}
+    for key in inp["_key"]:
+        p = by_key[key]
+        n = plan.get(key, 0)
+        res = fa.allocate(p, n, lo=lo, hi=hi, unit=int(unit))
+        if n > p.warehouse_units():
+            warns.append(f"{p.name}: 納品予定数 {n:,} が倉庫在庫 "
+                         f"{p.warehouse_units():,.0f}（バラ換算）を超えています")
+        for s in p.skus:
+            after = s.months(s.ship)
+            out.append({
+                "商品名": p.name, "振り分け先": s.size, "SKU": s.sku,
+                "FBA在庫": s.fba, "納品中": s.inbound, "30日販売": s.sales30,
+                "現在の在庫月数": s.months(), "納品数": s.ship,
+                "バラ換算": s.ship * s.mult, "納品後の在庫月数": after,
+                "目標幅": fa.band_label(after, lo, hi) if s.sells else "販売なし",
+                "注記": ""})
+        out.append({"商品名": p.name, "振り分け先": "倉庫保管", "SKU": "",
+                    "バラ換算": res["warehouse_units"],
+                    "注記": " ／ ".join(res["notes"])})
+    for w in warns:
+        st.warning(w)
+    res_df = pd.DataFrame(out)
+    rsty = _alloc_fmt(res_df, ["現在の在庫月数", "納品後の在庫月数"],
+                      ["FBA在庫", "納品中", "30日販売", "納品数", "バラ換算"])
+    rsty = _apply_product_bands(rsty, res_df)
+
+    def _band(v):
+        return (_bg("#d9f0dd") if v == "幅内"
+                else _bg("#fff1dc") if v in ("幅に未達", "幅より多い") else "")
+    rsty = _cellmap(rsty, _band, ["目標幅"])
+    st.dataframe(rsty, use_container_width=True, hide_index=True,
+                 column_config=_pin_cols(["商品名", "振り分け先"]),
+                 height=min(700, 60 + 36 * max(1, len(res_df))))
+    st.caption(
+        f"納品後の在庫月数が {lo:g}〜{hi:g}ヶ月に揃うよう、在庫月数の少ないサイズから"
+        "配ります。すでに目標より多いサイズには配りません（『幅より多い』）。"
+        f"納品数は {unit} 個単位に丸め、目標幅から外れる場合だけ1個単位にします。"
+        "配り切れない分と端数は『倉庫保管』の行に出ます。"
+        "セットの納品数は、倉庫でのセット組みが必要な数を含みます"
+        "（サイズ別の倉庫在庫とは照合していません）。")
+
 df = load()
 if df.empty:
     st.warning(f"スナップショットがまだ無い（{_ROOT}）")
@@ -990,6 +1236,8 @@ if df.empty:
 if st.sidebar.button("🔄 最新データに更新"):
     load.clear()
     _load_v2_live.clear()
+    _load_alloc_master.clear()
+    _load_fba_inbound.clear()
     st.rerun()
 
 # 会社別アプリ分離（2026-08-17 滝谷さん指示）: サードナレッジ/ナチュレ/ディアスリーは
