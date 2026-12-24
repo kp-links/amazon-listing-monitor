@@ -76,6 +76,18 @@ def _bg(color: str, extra: str = "") -> str:
     return f"background-color:{color};color:{_INK}" + (f";{extra}" if extra else "")
 
 
+def _err(e: Exception) -> str:
+    """画面に出す例外要約。HTTP系は inventory_snapshot._safe_err に丸める
+    （requests の例外文には URL＝シートID が載るため素で出さない）。それ以外
+    （自前の RuntimeError 等）は文言が切り分けに要るのでそのまま出す。"""
+    import requests
+    if isinstance(e, requests.exceptions.RequestException) \
+            or getattr(e, "response", None) is not None:
+        from inventory_snapshot import _safe_err
+        return _safe_err(e)
+    return f"{type(e).__name__}: {e}"
+
+
 def _pin_cols(cols) -> dict:
     """指定列を左に固定する column_config（pinned 未対応の旧streamlitでは無効化）。"""
     try:
@@ -347,7 +359,7 @@ def _render_v2(today: pd.DataFrame, bkey: str) -> bool:
         v2, issues = _load_v2_live(bkey)
     except Exception as e:  # noqa: BLE001 — fail-loud: 理由を画面に出してから代替表示
         st.error("在庫管理シートのライブ読み込みに失敗しました"
-                 f"（スナップショット表を表示します）: {type(e).__name__}: {e}")
+                 f"（スナップショット表を表示します）: {_err(e)}")
         return False
     for issue in issues:
         st.warning(f"列ズレの可能性: {issue}")
@@ -423,7 +435,7 @@ _ALL_COLS = ["商品名", "サイズ", "ASIN", "SKU",
 
 
 def _render_brand(b: pd.DataFrame, bkey: str) -> None:
-    """1ブランド分の画面（サマリ→①アラート→②v2ビュー→③推移）。widget keyはブランド別。"""
+    """1ブランド分の画面（サマリ→①アラート→②v2ビュー→③推移→④賞味期限）。widget keyはブランド別。"""
     dates = sorted(b["日付"].unique())
     latest = dates[-1]
     today = b[b["日付"] == latest]
@@ -466,6 +478,7 @@ def _render_brand(b: pd.DataFrame, bkey: str) -> None:
         _render_snapshot_table(today, bkey)
 
     _render_trend(b, bkey)
+    _render_expiry(today, bkey)
 
 
 def _render_snapshot_table(today: pd.DataFrame, bkey: str) -> None:
@@ -521,6 +534,451 @@ def _render_trend(b: pd.DataFrame, bkey: str) -> None:
     st.caption("並び順は最新値の昇順（少ない・危ないものが上）。Δ期間 = 最新 − 蓄積初日"
                "（薄赤=減少・薄緑=増加）。濃淡=値の大小（表全体で正規化）。"
                "蓄積が貯まるほど推移の解像度が上がります。")
+
+
+# ── ④ 賞味期限リスク（Step3・2系統）──────────────────────────────────────────
+# ①OEM倉庫ロット表（在庫管理シート・読み取り専用）②FBA賞味/消費期限在庫レポート
+# （Seller Central UI限定＝SP-API非対応が確定済みのため CSV/TSV 取込）。
+# 純ロジックは inventory_expiry.py（I/Oなし・単体テスト可）。ここは読み書きと描画のみ。
+# FBA取込の格納先は発注レコードと同じ蓄積先スプシ（SNAPSHOT_SHEET_ID）の専用タブ。
+# 追記専用（clear しない）＝過去の取込も履歴として残り、表示は最新の取込IDだけ。
+_EXP_FBA_TAB = "🧊FBA賞味期限(取込)"
+_EXP_FBA_MARK = "🧊 Inventory Pulse FBA賞味期限取込"
+_EXP_FBA_HEADERS = ["取込ID", "取込日時", "ブランド", "SKU", "FNSKU", "ASIN",
+                    "商品名", "数量", "賞味期限", "元ファイル"]
+_EXP_FBA_LAST_COL = "J"
+# _MASTER_SHEET は後段（発注レコード）で定義されるが、本セクションは _render_brand
+# から先に呼ばれるため同じ env をここで読む（値は同一）。
+_EXP_MASTER_SHEET = os.environ.get("SNAPSHOT_SHEET_ID", "")
+_EXP_TINT = {"⚫期限切れ": "#e6e6e6", "🔴90日以内": "#ffe0e0", "🟠180日以内": "#fff1dc",
+             "🟡1年以内": "#fffbd6", "🟢1年超": "", "❔期限不明": "#e3efff"}
+
+
+def _dstr(v) -> str:
+    return "" if v is None or (isinstance(v, float) and pd.isna(v)) else str(v)
+
+
+@st.cache_data(ttl=600)
+def _load_lots_live(brand_key: str) -> tuple[pd.DataFrame, list[str], str]:
+    """OEMロット表を生値で読む（読み取り専用）。戻り値=(ロットDF, 列ズレ警告, タブ名)。"""
+    import brands as brands_mod
+    import inventory_expiry as ie
+    from inventory_alert import resolve_title
+    from inventory_snapshot import _token
+    from sales30d import _a1, sheet_read
+
+    brand = brands_mod.get_brand(brand_key)
+    if not brand.lot_gid:
+        raise RuntimeError("このブランドのロット表（brands.py lot_gid）が未設定")
+    token = _token()
+    title = resolve_title(token, _SRC_SHEET, brand.lot_gid)
+    start = brand.lot_data_start_row
+    hrow = start - 1
+    head_rows = sheet_read(token, _SRC_SHEET, _a1(title, f"A{hrow}:Z{hrow}"))
+    head = [str(v).strip() for v in (head_rows[0] if head_rows else [])]
+    issues = []
+    for idx, expect in (brand.lot_header_expect or {}).items():
+        got = head[idx] if idx < len(head) else ""
+        if expect not in got:
+            issues.append(f"ロット表 列{idx} のヘッダが想定外（期待'{expect}'/実際'{got}'）"
+                          "→列の挿入/削除の可能性。brands.py の lot_cols を実シートで再検証")
+    rows = sheet_read(token, _SRC_SHEET, _a1(title, f"A{start}:Z"))
+    return ie.lot_rows_to_frame(rows, brand.lot_cols, start), issues, title
+
+
+def _fba_tab_exists(token: str) -> bool:
+    from sales30d import _sheets_call
+    meta = _sheets_call("GET", token, _EXP_MASTER_SHEET, "",
+                        params={"fields": "sheets.properties.title"})
+    return any(sh.get("properties", {}).get("title") == _EXP_FBA_TAB
+               for sh in meta.get("sheets", []))
+
+
+def _ensure_fba_tab(token: str, *, create: bool) -> bool:
+    """取込タブの所有印＋ヘッダを検証する（発注レコードと同型）。
+
+    create=False（読み取り経路）ではタブを作らず、無ければ False を返す
+    （画面表示のたびに書き込みが走らないようにする。作成は初回保存時のみ）。
+    """
+    from inventory_alert import get_or_create_tab
+    from sales30d import _a1, sheet_read, sheet_update
+    if not _fba_tab_exists(token):
+        if not create:
+            return False
+        get_or_create_tab(token, _EXP_MASTER_SHEET, _EXP_FBA_TAB)
+    head = sheet_read(token, _EXP_MASTER_SHEET, _a1(_EXP_FBA_TAB, f"A1:{_EXP_FBA_LAST_COL}2"))
+    a1 = str(head[0][0]).strip() if head and head[0] else ""
+    if not a1:
+        if not create:
+            return False
+        sheet_update(
+            token, _EXP_MASTER_SHEET, _a1(_EXP_FBA_TAB, f"A1:{_EXP_FBA_LAST_COL}2"),
+            [[f"{_EXP_FBA_MARK}（UIから追記・手編集禁止）"]
+             + [""] * (len(_EXP_FBA_HEADERS) - 1), _EXP_FBA_HEADERS])
+        return True
+    if not a1.startswith(_EXP_FBA_MARK):
+        raise RuntimeError(f"タブ '{_EXP_FBA_TAB}' のA1が所有印で始まらない"
+                           "（人手タブの可能性）→書き込み中止")
+    hdr = [str(v).strip() for v in (head[1] if len(head) >= 2 else [])]
+    if hdr[:len(_EXP_FBA_HEADERS)] != _EXP_FBA_HEADERS:
+        raise RuntimeError(f"タブ '{_EXP_FBA_TAB}' のヘッダが想定と不一致→書き込み中止"
+                           f"（実際: {hdr[:len(_EXP_FBA_HEADERS)]}）")
+    return True
+
+
+@st.cache_data(ttl=60)
+def _load_fba_import(brand_key: str) -> tuple[pd.DataFrame, str]:
+    """最新の取込IDの行だけ返す。戻り値=(DF, 取込日時)。取込が無ければ空。
+
+    Sheets の読み取りタイムアウト（Cloud Run 初回アクセスで発生実績あり）は
+    1回だけ再試行する。読み取り専用なので再試行に副作用はない。
+    """
+    import requests
+    from inventory_snapshot import _token
+    from sales30d import _a1, sheet_read
+    token = _token()
+    for attempt in (1, 2):
+        try:
+            if not _ensure_fba_tab(token, create=False):
+                return pd.DataFrame(), ""
+            rows = sheet_read(token, _EXP_MASTER_SHEET,
+                              _a1(_EXP_FBA_TAB, f"A3:{_EXP_FBA_LAST_COL}"))
+            break
+        except requests.exceptions.Timeout:
+            if attempt == 2:
+                raise
+    recs = []
+    for r in rows:
+        def cell(i):
+            return str(r[i]).strip() if i < len(r) else ""
+        if not cell(0).isdigit() or cell(2) != brand_key:
+            continue
+        recs.append({name: cell(j) for j, name in enumerate(_EXP_FBA_HEADERS)})
+    if not recs:
+        return pd.DataFrame(), ""
+    df = pd.DataFrame(recs)
+    df["取込ID"] = pd.to_numeric(df["取込ID"], errors="coerce")
+    latest = df["取込ID"].max()
+    df = df[df["取込ID"] == latest].copy()
+    df["数量"] = pd.to_numeric(df["数量"], errors="coerce").fillna(0)
+    parsed = pd.to_datetime(df["賞味期限"], errors="coerce", format="mixed")
+    df["賞味期限"] = [d.date() if not pd.isna(d) else None for d in parsed]
+    return df, str(df["取込日時"].iloc[0])
+
+
+def _append_fba_import(brand_key: str, parsed: pd.DataFrame, filename: str) -> int:
+    """正規化済みレポートを1取込=1ID で追記する。件数を読み戻して verify。"""
+    import urllib.parse
+    from inventory_snapshot import _token
+    from sales30d import _a1, _sheets_call, sheet_read
+    token = _token()
+    _ensure_fba_tab(token, create=True)
+    cur = sheet_read(token, _EXP_MASTER_SHEET, _a1(_EXP_FBA_TAB, "A3:A"))
+    ids = [int(str(v[0]).strip()) for v in cur if v and str(v[0]).strip().isdigit()]
+    new_id = (max(ids) + 1) if ids else 1
+    # _order_now は後段（発注レコード）で定義され、本関数は先に呼ばれ得るため自前で作る
+    from datetime import datetime
+    from inventory_alert import JST
+    now = datetime.now(JST).strftime("%Y/%m/%d %H:%M JST")
+    body = [[new_id, now, brand_key, r["SKU"], r["FNSKU"], r["ASIN"], r["商品名"],
+             int(r["数量"]) if not pd.isna(r["数量"]) else 0,
+             _dstr(r["賞味期限"]) or r["賞味期限(原文)"], filename]
+            for _, r in parsed.iterrows()]
+    suffix = ("/values/"
+              + urllib.parse.quote(_a1(_EXP_FBA_TAB, f"A2:{_EXP_FBA_LAST_COL}"), safe="")
+              + ":append")
+    res = _sheets_call("POST", token, _EXP_MASTER_SHEET, suffix,
+                       params={"valueInputOption": "RAW",
+                               "insertDataOption": "INSERT_ROWS"},
+                       body={"values": body})
+    upd = res.get("updates", {})
+    got = int(upd.get("updatedRows", 0) or 0)
+    if got != len(body):
+        raise RuntimeError(f"append の updatedRows={got} が送信行数 {len(body)} と不一致"
+                           "→タブを直接確認してください")
+    m = re.search(r"!A(\d+):[A-Z]+(\d+)", upd.get("updatedRange", ""))
+    if not m:
+        raise RuntimeError("append結果のレンジが解釈できない→タブを直接確認してください")
+    r0, r1 = int(m.group(1)), int(m.group(2))
+    if r1 - r0 + 1 != len(body):
+        raise RuntimeError(f"append範囲 {r0}-{r1} が送信行数 {len(body)} と不一致")
+    # ID重複ガード（発注レコードと同型・Codex P2）: 同時保存で同じ max+1 を計算した
+    # 場合、自行範囲（updatedRange）だけを再採番して verify する。
+    all_ids = [int(str(v[0]).strip())
+               for v in sheet_read(token, _EXP_MASTER_SHEET, _a1(_EXP_FBA_TAB, "A3:A"))
+               if v and str(v[0]).strip().isdigit()]
+    if all_ids.count(new_id) > len(body):
+        fixed = max(all_ids) + 1
+        _sheets_call("POST", token, _EXP_MASTER_SHEET, "/values:batchUpdate",
+                     body={"valueInputOption": "RAW",
+                           "data": [{"range": _a1(_EXP_FBA_TAB, f"A{r0}:A{r1}"),
+                                     "values": [[fixed]] * len(body)}]})
+        print(f"[fba-expiry-import] ID重複を検知し 行{r0}-{r1} を ID{new_id}→{fixed} に再採番")
+        new_id = fixed
+    back = sheet_read(token, _EXP_MASTER_SHEET, _a1(_EXP_FBA_TAB, f"A{r0}:A{r1}"))
+    n_back = sum(1 for v in back if v and str(v[0]).strip() == str(new_id))
+    if n_back != len(body):
+        raise RuntimeError(f"verify失敗: 行{r0}-{r1} の取込ID{new_id} が {n_back}行"
+                           f"（期待 {len(body)}）")
+    print(f"[fba-expiry-import] ID{new_id} {brand_key} {len(body)}行 file='{filename}'")
+    return new_id
+
+
+def _style_tiers(frame: pd.DataFrame):
+    """段階列の値で行全体に薄い背景（優先度絵文字が主情報・色は補助）。"""
+    def _row(row):
+        css = _bg(_EXP_TINT.get(str(row.get("段階", "")), "")) \
+            if _EXP_TINT.get(str(row.get("段階", ""))) else ""
+        return [css] * len(row)
+    show = frame.copy()
+    for c in show.columns:
+        if show[c].dtype == object and show[c].map(lambda v: hasattr(v, "year")).any():
+            show[c] = show[c].map(_dstr)
+    return _style_commas(show).apply(_row, axis=1)
+
+
+def _render_expiry(today: pd.DataFrame, bkey: str) -> None:
+    """④賞味期限リスク（OEMロット表＋FBA取込）。"""
+    import inventory_expiry as ie
+    from datetime import datetime
+    from inventory_alert import JST
+
+    st.subheader("④ 賞味期限リスク（OEM倉庫ロット表 ＋ FBA賞味/消費期限レポート）")
+    if not (_SRC_SHEET and _UI_BRAND and bkey == _UI_BRAND):
+        if bkey == _UI_BRAND or not _UI_BRAND:
+            st.info("SALES_SHEET_ID / UI_BRAND が未設定のため賞味期限タブは無効です")
+        return
+    now_d = datetime.now(JST).date()
+
+    with st.expander("判定パラメータ", expanded=False):
+        p1, p2, p3, p4 = st.columns(4)
+        buffer_days = int(p1.number_input(
+            "売り切りバッファ（期限の何日前までに消化するか＝FBA納品条件の目安）",
+            min_value=0, max_value=365, value=90, step=15, key=f"exp_buf_{bkey}"))
+        # 既定OFF: 実シートの製造完了日はロット順と矛盾する行が複数あり（2026-09-03
+        # 実査）、推定を既定で混ぜると誤った「期限切れ」を主指標に出してしまう。
+        use_est = p2.checkbox("製造完了日から期限を推定する（実験的・要確認）", value=False,
+                              key=f"exp_est_{bkey}")
+        default_months = int(p3.number_input(
+            "推定用の賞味期間（月・商品別実績が無い時）", min_value=3, max_value=60,
+            value=ie.DEFAULT_SHELF_MONTHS, step=1, key=f"exp_months_{bkey}"))
+        only_stock = p4.checkbox("在庫ありロットのみ", value=True, key=f"exp_stock_{bkey}")
+
+    # ── ①OEMロット表 ──
+    try:
+        lots, issues, lot_title = _load_lots_live(bkey)
+    except Exception as e:  # noqa: BLE001 — fail-loud
+        st.error(f"ロット表の読み込みに失敗: {_err(e)}")
+        lots, issues, lot_title = pd.DataFrame(), [], ""
+    for issue in issues:
+        st.warning(f"列ズレの可能性: {issue}")
+
+    # 日販＝シート販売数(総)÷30（v2の30日販売数。bot日販列が全SKU未記録のため）。
+    # 先行消化＝FBA在庫＋ココ在庫（OEMロットより先に売れる在庫）。
+    rate, ahead = {}, {}
+    if not today.empty and "ASIN" in today.columns:
+        s = pd.to_numeric(today.get("シート販売数(総)"), errors="coerce").fillna(0)
+        fba = pd.to_numeric(today.get("FBA在庫"), errors="coerce").fillna(0)
+        coco = pd.to_numeric(today.get("ココ在庫"), errors="coerce").fillna(0)
+        for a, v, f, c in zip(today["ASIN"].astype(str), s, fba, coco):
+            if a and a != "nan":
+                rate[a] = float(v) / 30.0
+                ahead[a] = float(f) + float(c)
+
+    if not lots.empty:
+        shelf = ie.shelf_life_by_product(lots)
+        if use_est:   # 推定を使う時だけ、その根拠（製造完了日）の矛盾を警告
+            in_stock = set(lots.loc[lots["在庫(個)"] > 0, "No"].astype(str))
+            for w in ie.lot_order_warnings(lots, only_nos=in_stock):
+                st.warning(w)
+        if only_stock:
+            lots = lots[lots["在庫(個)"] > 0]
+        lots = ie.enrich_lots(lots, now_d, shelf_months=shelf,
+                              default_months=default_months, use_estimate=use_est)
+        lots = ie.fifo_excess(lots, now_d, daily_rate=rate, ahead_qty=ahead,
+                              buffer_days=buffer_days)
+        lots["_o"] = lots["段階"].map(ie.TIER_ORDER)
+        lots = lots.sort_values(["_o", "残日数", "商品", "行"], na_position="last")
+
+    # ── ②FBA取込（最新） ──
+    fba_saved, fba_when = pd.DataFrame(), ""
+    fba_persist = bool(_EXP_MASTER_SHEET) and _UI_BRAND in ("", "labo")
+    if fba_persist:
+        try:
+            fba_saved, fba_when = _load_fba_import(bkey)
+        except Exception as e:  # noqa: BLE001
+            st.error(f"FBA取込タブの読み込みに失敗: {_err(e)}")
+    if not fba_saved.empty:
+        fba_saved = ie.enrich_fba(fba_saved, now_d)
+
+    # ── サマリ（判断材料ファースト） ──
+    def _qty_in(frame, tiers):
+        if frame.empty or "段階" not in frame.columns:
+            return 0
+        col = "在庫(個)" if "在庫(個)" in frame.columns else "数量"
+        return int(frame.loc[frame["段階"].isin(tiers), col].sum())
+    urgent = (ie.TIER_EXPIRED, ie.TIER_90)
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("⚫/🔴 期限切れ・90日以内（個）",
+              f"{_qty_in(lots, urgent) + _qty_in(fba_saved, urgent):,}")
+    m2.metric("🟠 180日以内（個）",
+              f"{_qty_in(lots, (ie.TIER_180,)) + _qty_in(fba_saved, (ie.TIER_180,)):,}")
+    excess = (pd.to_numeric(lots.get("消化不能見込み"), errors="coerce").fillna(0).sum()
+              if not lots.empty else 0)
+    m3.metric("消化不能見込み（OEM・個）", f"{int(excess):,}")
+    m4.metric("❔ 期限不明（OEM在庫・個）", f"{_qty_in(lots, (ie.TIER_UNKNOWN,)):,}")
+
+    t_oem, t_fba, t_sum = st.tabs(["🏭 OEM倉庫ロット", "📦 FBA（レポート取込）",
+                                   "📋 商品別サマリ"])
+
+    with t_oem:
+        if lots.empty:
+            st.info("ロット表から在庫ありロットを読めませんでした")
+        else:
+            st.caption(
+                f"読み取り元: 在庫管理シート『{lot_title}』（読み取り専用・更新はOEM側）。"
+                "賞味期限は月粒度のため月初扱い（安全側）。"
+                "消化不能見込み＝ASIN単位のFIFO（FBA在庫＋ココ在庫を先に消化）で、"
+                f"期限の{buffer_days}日前までに 日販（シート販売数(総)÷30）で売り切れない数。"
+                "期限根拠『推定』は 製造完了日＋賞味期間 で、確定値ではありません。")
+            cols = ["段階", "商品", "サイズ", "No", "ロット", "在庫(個)", "賞味期限(原文)",
+                    "期限", "期限根拠", "残日数", "製造完了日", "消化期限", "売り切り予定日",
+                    "消化不能見込み", "ASIN", "行"]
+            view = lots[[c for c in cols if c in lots.columns]]
+            st.dataframe(_style_tiers(view), use_container_width=True, hide_index=True,
+                         column_config=_pin_cols(["段階", "商品", "サイズ"]),
+                         height=min(600, 60 + 36 * len(view)))
+            unk = lots[lots["段階"] == ie.TIER_UNKNOWN]
+            if not unk.empty:
+                with st.expander(f"❔ 期限不明ロット {len(unk)}件 "
+                                 f"{int(unk['在庫(個)'].sum()):,}個 → OEMに賞味期限/製造完了日の"
+                                 "入力を依頼する一覧"):
+                    ask = unk.groupby(["商品", "No", "ロット"], as_index=False)["在庫(個)"].sum()
+                    st.dataframe(_style_commas(ask), use_container_width=True,
+                                 hide_index=True)
+            bad_asin = lots[(lots["ASIN"] == "") & (lots["在庫(個)"] > 0)]
+            if not bad_asin.empty:
+                st.caption(f"ASINなし（楽天用など）{len(bad_asin)}行は日販が引けないため"
+                           "消化見込みを出していません。")
+
+    with t_fba:
+        st.caption("Seller Central『賞味/消費期限在庫レポート』（フルフィルメント＞在庫）を"
+                   "CSV/TSVでダウンロードして取り込む。SP-APIに対応レポート型が無いため"
+                   "手動取込のみ。列名はヘッダの部分一致で自動判定。")
+        up = st.file_uploader("レポートファイル（.csv / .tsv / .txt）",
+                              type=["csv", "tsv", "txt"], key=f"exp_up_{bkey}")
+        if up is not None:
+            parsed, headers, perr = ie.parse_fba_report(up.getvalue(), up.name)
+            for msg in perr:
+                st.warning(msg)
+            if headers and parsed.empty:
+                st.caption("検出したヘッダ: " + " | ".join(headers))
+            if not parsed.empty:
+                prev = ie.enrich_fba(parsed, now_d)
+                prev["_o"] = prev["段階"].map(ie.TIER_ORDER)
+                prev = prev.sort_values(["_o", "残日数"], na_position="last")
+                st.write(f"読み取り {len(prev)}行 ／ 数量計 {int(prev['数量'].sum()):,}")
+                st.dataframe(_style_tiers(prev.drop(columns=["_o"])),
+                             use_container_width=True, hide_index=True,
+                             height=min(480, 60 + 36 * len(prev)))
+                if fba_persist:
+                    if st.button("この取込を保存（蓄積先スプシに追記）",
+                                 key=f"exp_save_{bkey}"):
+                        try:
+                            iid = _append_fba_import(bkey, parsed, up.name)
+                        except Exception as e:  # noqa: BLE001 — fail-closed
+                            st.error("保存に失敗（部分的に追記された可能性あり。"
+                                     "再保存の前にタブ『🧊FBA賞味期限(取込)』を直接"
+                                     f"確認してください）: {_err(e)}")
+                        else:
+                            _load_fba_import.clear()
+                            st.session_state["exp_saved_msg"] = \
+                                f"取込ID {iid} として {len(parsed)} 行を保存しました"
+                            st.rerun()
+                else:
+                    st.info("SNAPSHOT_SHEET_ID 未設定のため、この環境では保存せず表示のみ")
+        if st.session_state.get("exp_saved_msg"):
+            st.success(st.session_state.pop("exp_saved_msg"))
+        if not fba_saved.empty:
+            st.markdown(f"**保存済みの最新取込**（{fba_when}・{len(fba_saved)}行）")
+            fs = fba_saved.copy()
+            fs["_o"] = fs["段階"].map(ie.TIER_ORDER)
+            fs = fs.sort_values(["_o", "残日数"], na_position="last")
+            st.dataframe(_style_tiers(fs[["段階", "SKU", "商品名", "ASIN", "FNSKU", "数量",
+                                          "賞味期限", "残日数"]]),
+                         use_container_width=True, hide_index=True,
+                         height=min(480, 60 + 36 * len(fs)))
+        elif fba_persist:
+            st.info("保存済みの取込はまだありません")
+
+    with t_sum:
+        if lots.empty and fba_saved.empty:
+            st.info("表示できるデータがありません")
+        else:
+            parts = []
+            if not lots.empty:
+                g = lots.groupby(["商品", "サイズ", "ASIN"], as_index=False).agg(
+                    OEM在庫=("在庫(個)", "sum"),
+                    OEM最短期限=("期限", lambda s: min([e for e in s if e is not None],
+                                                       default=None)),
+                    OEM期限不明=("在庫(個)", lambda s: float(
+                        s[lots.loc[s.index, "段階"] == ie.TIER_UNKNOWN].sum())),
+                    消化不能見込み=("消化不能見込み",
+                                lambda s: float(pd.to_numeric(s, errors="coerce").fillna(0).sum())),
+                )
+                parts.append(g)
+            summ = parts[0] if parts else pd.DataFrame(columns=["商品", "サイズ", "ASIN"])
+            if not fba_saved.empty:
+                f = fba_saved.groupby("ASIN", as_index=False).agg(
+                    FBA数量=("数量", "sum"),
+                    FBA最短期限=("賞味期限", lambda s: min([e for e in s if e is not None],
+                                                         default=None)))
+                summ = summ.merge(f, on="ASIN", how="outer") if not summ.empty else f
+                # FBAのみのASINは商品名/サイズをスナップショットから補う
+                if not today.empty and "ASIN" in today.columns:
+                    look = today.drop_duplicates("ASIN").set_index(today["ASIN"].astype(str))
+                    for c in ("商品", "サイズ"):
+                        src = "商品名" if c == "商品" else "サイズ"
+                        if c not in summ.columns:
+                            summ[c] = None
+                        miss = summ[c].isna() | (summ[c].astype(str) == "")
+                        summ.loc[miss, c] = summ.loc[miss, "ASIN"].map(
+                            look[src] if src in look.columns else {})
+            def _days(e):
+                return (e - now_d).days if e is not None and not pd.isna(e) else None
+            summ["最短残日数"] = [
+                min([d for d in (_days(r.get("OEM最短期限")), _days(r.get("FBA最短期限")))
+                     if d is not None], default=None)
+                for _, r in summ.iterrows()]
+            summ["段階"] = [ie.tier_of(d) for d in summ["最短残日数"]]
+
+            def _action(r):
+                d = r["最短残日数"]
+                ex = float(r.get("消化不能見込み") or 0)
+                unk = float(r.get("OEM期限不明") or 0)
+                if d is not None and d < 0:
+                    return "廃棄/販売停止の判断（期限切れ）"
+                if ex > 0:
+                    return f"消化不能 {int(ex):,}個 → 販促で消化 or 廃棄前提で発注抑制"
+                if d is not None and d <= buffer_days:
+                    return "FBA納品不可ライン → ココ/自社発送で消化"
+                if d is not None and d <= 180:
+                    return "早期にFBA納品・値引き施策で回転を上げる"
+                if unk > 0 and d is None:
+                    return f"期限不明 {int(unk):,}個 → OEMに期限入力を依頼"
+                return ""
+            summ["次のアクション"] = [_action(r) for _, r in summ.iterrows()]
+            summ["_o"] = summ["段階"].map(ie.TIER_ORDER)
+            summ = summ.sort_values(["_o", "最短残日数"], na_position="last")
+            order = ["段階", "商品", "サイズ", "ASIN", "OEM在庫", "OEM最短期限",
+                     "FBA数量", "FBA最短期限", "最短残日数", "消化不能見込み",
+                     "OEM期限不明", "次のアクション"]
+            view = summ[[c for c in order if c in summ.columns]]
+            st.dataframe(_style_tiers(view), use_container_width=True, hide_index=True,
+                         column_config=_pin_cols(["段階", "商品", "サイズ"]),
+                         height=min(600, 60 + 36 * len(view)))
+            st.caption("最短残日数＝OEM/FBAの最も早い期限までの日数。段階は最短残日数で判定。"
+                       "『次のアクション』は閾値ベースの機械的提案で、最終判断は人が行う。")
 
 
 df = load()
@@ -935,7 +1393,7 @@ else:
                 n, errs = _save_orders(edited_orders, view)
             except Exception as e:  # noqa: BLE001 — 部分書込の可能性も画面に明示
                 st.error(f"保存に失敗（部分的に書き込まれた可能性あり。"
-                         f"タブを直接確認してください）: {type(e).__name__}: {e}")
+                         f"タブを直接確認してください）: {_err(e)}")
                 st.stop()
             if errs:
                 st.error("保存を中止しました: " + " ／ ".join(errs))
@@ -997,7 +1455,7 @@ with st.expander("⚙️ SKU別 発注LT設定（🧩SKUマスタdraft を直接
                 n, errs = _save_lt(edited_df, master_df)
             except Exception as e:  # noqa: BLE001 — 部分書込の可能性も画面に明示する
                 st.error(f"保存に失敗（部分的に書き込まれた可能性あり。"
-                         f"マスタタブを直接確認してください）: {type(e).__name__}: {e}")
+                         f"マスタタブを直接確認してください）: {_err(e)}")
                 st.stop()
             if errs:
                 st.error("保存を中止しました: " + " ／ ".join(errs))
