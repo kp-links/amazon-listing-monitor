@@ -78,10 +78,13 @@ LABO_FORMAT_COLS = {
     "alert_order": 22, "alert_fba": 23, "alert_coco": 24, "alert_done": 25,
     "lot_current": 26, "lot_ordered": 27,
     "delivery_plan": 28, "delivery_plan_qty": 29, "order_lot": 30,
-    "new_lot_assign": 31, "aerologi": 32, "set_assembly": 33, "order_consider": 34,
-    "amazon_todo_date": 35, "amazon_todo": 36, "amazon_todo_qty": 37,
-    "coco_todo_date": 38, "coco_todo": 39, "coco_todo_qty": 40,
-    "sku_comment": 41,
+    # 2026-10-08 頃に担当者が「新ロット振り分け/エアロジ入荷登録/セット組み依頼」の
+    # 3列を削除（以降 -3。2026-12-24 実シートのヘッダ行で再検証）。AN〜AP は
+    # 新設の「過去の出荷依頼履歴」（日付/内容/数量）で、bot は読まない。
+    "order_consider": 31,
+    "amazon_todo_date": 32, "amazon_todo": 33, "amazon_todo_qty": 34,
+    "coco_todo_date": 35, "coco_todo": 36, "coco_todo_qty": 37,
+    "sku_comment": 38,
 }
 # Qiera「フォーマット」(gid=1674969562)。ナチュレ同型だが「ラベル」列が無く、
 # 新ロット振り分け以降が1列詰まる。sku_comment は AM(38)。
@@ -115,8 +118,8 @@ QIERA_NE_COLS = {"sku": 3, "coco_7d": 4, "coco_30d": 5}
 # 挿入列自体も検証点に追加して次の挿入/削除を即検知する）。
 NATURE_HEADER_EXPECT = {0: "商品名", 3: "SKU", 27: "発注ロット",
                         31: "セット組み依頼", 36: "入り数", 40: "SKU全体コメント"}
-LABO_HEADER_EXPECT = {0: "商品名", 3: "SKU", 30: "発注ロット",
-                      33: "セット組み依頼", 41: "SKU全体コメント"}
+LABO_HEADER_EXPECT = {0: "商品名", 3: "SKU", 5: "FBA", 12: "Amazon", 30: "発注ロット",
+                      31: "発注検討", 33: "Amazonへの出荷依頼数", 38: "SKU全体コメント"}
 QIERA_HEADER_EXPECT = {0: "商品名", 3: "SKU", 27: "発注ロット",
                        30: "セット組み依頼", 35: "入り数", 39: "SKU全体コメント"}
 
