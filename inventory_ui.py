@@ -998,14 +998,49 @@ def _load_alloc_master() -> dict:
 
 
 @st.cache_data(ttl=600)
-def _load_fba_inbound() -> dict:
-    """{ASIN: 納品中の数}。認証の有無は呼び出し側で見る（None をキャッシュしない）。"""
+def _load_fba_inbound(account: str) -> dict:
+    """{ASIN: 納品中の数}。認証の有無は呼び出し側で見る（None をキャッシュしない）。
+
+    account（認証の節名）はキャッシュキー用。別口座の結果を使い回さない。"""
     from monitor import get_fba_inventory
     from sales30d import lwa_token
     _, detail = get_fba_inventory(lwa_token())
     if not detail:   # get_fba_inventory は失敗を空で返す＝0扱いにせず失敗として扱う
         raise RuntimeError("FBA在庫サマリが0件（SP-API応答なし）")
     return {a: d.get("inbound", 0) for a, d in detail.items()}
+
+
+_SPAPI_HOSTS = {"fe": "sellingpartnerapi-fe.amazon.com",
+                "na": "sellingpartnerapi-na.amazon.com",
+                "eu": "sellingpartnerapi-eu.amazon.com"}
+
+
+def _spapi_env_from_toml() -> None:
+    """SP-API 認証を共通シークレットファイルから環境変数へ載せる（未設定時のみ）。
+
+    認証情報を別シークレットへ複製しない（LWA 秘密鍵は180日で失効＝更新箇所を
+    増やさない）。会社の取り違え防止のため、節名は SPAPI_TOML_SECTION で必ず
+    明示させる（既定値を持たない）。値はログ・画面に出さない。
+    """
+    path = os.environ.get("PULSE_SECRETS_TOML", "")
+    section = os.environ.get("SPAPI_TOML_SECTION", "")
+    if not (path and section):
+        return   # ファイル指定なし＝環境変数の SPAPI_* をそのまま使う（GHA・ローカル）
+    # 指定があれば必ず同じ節の5値で上書きする（環境に残った別口座の値と混ぜない）
+    import tomllib
+    raw = Path(path).read_bytes().decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    sec = tomllib.loads(raw).get(section)
+    if not isinstance(sec, dict):
+        raise RuntimeError("SP-API 設定の節が見つかりません")
+    host = _SPAPI_HOSTS.get(str(sec.get("region", "")).lower())
+    need = {"SPAPI_REFRESH_TOKEN": sec.get("refresh_token"),
+            "SPAPI_LWA_CLIENT_ID": sec.get("lwa_client_id"),
+            "SPAPI_LWA_CLIENT_SECRET": sec.get("lwa_client_secret"),
+            "SPAPI_MARKETPLACE_ID": sec.get("marketplace_id"),
+            "SPAPI_HOST": host}
+    if not all(need.values()):
+        raise RuntimeError("SP-API 設定に不足があります")
+    os.environ.update({k: str(v) for k, v in need.items()})
 
 
 def _alloc_fmt(frame: pd.DataFrame, month_cols, int_cols):
@@ -1066,11 +1101,25 @@ def _render_fba_alloc(bkey: str) -> None:
     inbound_auto: dict | None = None
     _manual_msg = ("下の表の『納品中』に手入力してください（未入力のままだと、"
                    "納品済みの商品にも『在庫納品必要』が出ます）。")
+    try:
+        _spapi_env_from_toml()
+    except Exception as e:  # noqa: BLE001 — 設定不備は手入力に倒す（文面は固定＋型名）
+        st.warning(f"SP-API 設定を読めませんでした（{type(e).__name__}）。" + _manual_msg)
     if not os.environ.get("SPAPI_REFRESH_TOKEN"):
         st.warning("納品中の数量を自動取得できない環境です。" + _manual_msg)
     else:
         try:
-            inbound_auto = _load_fba_inbound()
+            inbound_auto = _load_fba_inbound(
+                os.environ.get("SPAPI_TOML_SECTION", "env"))
+            # 別会社の口座を読んでいないかの検査: シートのASINの過半がFBA在庫サマリに
+            # 無ければ採用しない（多社化の取り違えは静かに他社の数字を見せる）。
+            sheet_asins = {a.strip() for a in src["ASIN"].astype(str)
+                           if a.strip() and a.strip().lower() != "nan"}
+            hit = len(sheet_asins & set(inbound_auto))
+            if sheet_asins and hit < len(sheet_asins) * 0.5:
+                inbound_auto = None
+                st.error("SP-API の出品者口座がこのシートと一致しません"
+                         f"（ASIN一致 {hit}/{len(sheet_asins)}）。" + _manual_msg)
         except Exception as e:  # noqa: BLE001 — 認証系の例外文は画面に出さない（型名のみ）
             st.warning("納品中の数量の自動取得に失敗しました"
                        f"（{type(e).__name__}）。" + _manual_msg)
@@ -1081,6 +1130,8 @@ def _render_fba_alloc(bkey: str) -> None:
         for i, a in enumerate(asins):
             if a and a not in set(dup):
                 src.at[i, "納品中"] = float(inbound_auto.get(a, 0) or 0)
+        st.caption("納品中 = Amazonの在庫サマリの『納品作業中＋輸送中＋受領中』の合計"
+                   "（納品プランを作成した時点から数え、受領が済むと消えます）。")
         if not dup.empty:   # ASIN単位の値をどの行に付けるか決められない＝付けない
             st.warning("同じASINが複数行にあるため、納品中を反映していない行があります: "
                        + "・".join(sorted(set(dup))))
