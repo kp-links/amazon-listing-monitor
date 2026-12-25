@@ -1210,8 +1210,67 @@ def _render_fba_alloc(bkey: str) -> None:
 
     if n_need == 0:
         st.success("在庫納品が必要な商品はありません")
-        return
+    else:
+        _alloc_need_section(fa, judge, products, bkey, need_m, lo, hi, unit)
+    st.divider()
+    _alloc_pick_section(fa, products, bkey, lo, hi, unit)
 
+
+def _alloc_pick_section(fa, products, bkey: str, lo: float, hi: float, unit) -> None:
+    """判定に関係なく、選んだ1商品へ納品予定数を振り分ける（新商品の製造元直送など）。
+
+    倉庫在庫とは照合しない（直送は倉庫を通らない）。30日販売は上書きできる
+    （発売前・発売直後は実績が無い／少ないため想定数を入れる）。元の Sku は書き換えない。
+    """
+    import dataclasses
+
+    st.markdown("**商品を選んで振り分け（新商品の直送など・判定に関係なく計算）**")
+    st.caption("『納品不要』の商品や新商品でも、納品予定数を入れて振り分けを計算できます。"
+               "倉庫在庫とは照合しません。入力は保存されません。")
+    labels: dict[str, object] = {}
+    for q in products:   # 同名の商品（束ね方が違う等）は先頭SKUを添えて区別する
+        lab = q.name if q.name not in labels else f"{q.name}（{q.skus[0].sku}）"
+        while lab in labels:
+            lab += "′"
+        labels[lab] = q
+    pick = st.selectbox("商品", sorted(labels), index=None, placeholder="商品を選択",
+                        key=f"al_pick_{bkey}")
+    if pick is None or pick not in labels:
+        return
+    p0 = labels[pick]
+    if p0.blocked:
+        st.error(p0.blocked)
+        return
+    n = st.number_input("納品予定数（バラ換算の総数）", 0, 10_000_000, 0, 10,
+                        key=f"al_pickn_{bkey}_{p0.key}")
+    base = pd.DataFrame([{
+        "サイズ": s.size, "SKU": s.sku, "バラ換算(1個あたり)": s.mult,
+        "FBA在庫": s.fba, "納品中": s.inbound, "30日販売": float(s.sales30 or 0)}
+        for s in p0.skus])
+    ed = st.data_editor(
+        base, hide_index=True, num_rows="fixed", key=f"al_picks_{bkey}_{p0.key}",
+        disabled=[c for c in base.columns if c != "30日販売"],
+        column_config={
+            "FBA在庫": st.column_config.NumberColumn(format="%d"),
+            "納品中": st.column_config.NumberColumn(format="%d"),
+            "30日販売": st.column_config.NumberColumn(min_value=0, step=1, format="%d")})
+    st.caption("『30日販売』は書き換えできます。販売実績がまだ無い新商品は、"
+               "見込みの月間販売数を入れてください（0のサイズには配りません）。")
+    sales = dict(zip(ed["SKU"].astype(str),   # 行順に頼らずSKUで対応付ける
+                     pd.to_numeric(ed["30日販売"], errors="coerce").fillna(0)))
+    p = fa.Product(key=p0.key, name=p0.name, dedicated=p0.dedicated,
+                   skus=[dataclasses.replace(s, sales30=float(sales.get(s.sku, 0)), ship=0)
+                         for s in p0.skus])
+    if not any(s.sells for s in p.skus):
+        st.info("30日販売がすべて0です。見込みの販売数を入力してください。")
+        return
+    if n <= 0:
+        st.info("納品予定数を入力すると、振り分け結果が出ます。")
+        return
+    _alloc_result_table(fa, [(p, int(n))], lo, hi, unit, check_wh=False)
+
+
+def _alloc_need_section(fa, judge, products, bkey: str, need_m, lo, hi, unit) -> None:
     # ── 納品予定数の入力（在庫納品必要の商品のみ）──
     st.markdown("**納品予定数を入力（バラ換算の総数・保存されません）**")
     inp = judge[judge["判定"] == fa.NEED_LABEL][
@@ -1234,14 +1293,17 @@ def _render_fba_alloc(bkey: str) -> None:
     plan = {k: int(v) if not pd.isna(v) else 0
             for k, v in zip(edited["_key"], edited["納品予定数"])}
 
-    # ── 振り分け結果 ──
-    out, warns = [], []
     by_key = {p.key: p for p in products}
-    for key in inp["_key"]:
-        p = by_key[key]
-        n = plan.get(key, 0)
+    _alloc_result_table(fa, [(by_key[k], plan.get(k, 0)) for k in inp["_key"]],
+                        lo, hi, unit, check_wh=True)
+
+
+def _alloc_result_table(fa, items, lo: float, hi: float, unit, *, check_wh: bool) -> None:
+    """振り分け結果の表。items = [(Product, 納品予定数)]。check_wh=倉庫在庫超過を警告。"""
+    out, warns = [], []
+    for p, n in items:
         res = fa.allocate(p, n, lo=lo, hi=hi, unit=int(unit))
-        if n > p.warehouse_units():
+        if check_wh and n > p.warehouse_units():
             warns.append(f"{p.name}: 納品予定数 {n:,} が倉庫在庫 "
                          f"{p.warehouse_units():,.0f}（バラ換算）を超えています")
         for s in p.skus:

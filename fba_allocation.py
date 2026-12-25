@@ -6,7 +6,7 @@
     在庫月数 = (FBA在庫 + 納品中) ÷ 直近30日販売数 を出し、
     1つでも判定しきい値（既定 1.5ヶ月）を切れば商品全体を「在庫納品必要」とする。
   * 納品予定数（バラ換算の総数）を、納品後の在庫月数がなるべく揃うように
-    各SKUへ配る。FBA側の上限は目標幅（既定 4.7〜4.9ヶ月）で、超える分は倉庫保管。
+    各SKUへ配る。FBA側の上限は目標幅（既定 4.8〜5.0ヶ月）で、超える分は倉庫保管。
 
 用語:
   * バラ換算 = 基準単品の個数。2個セット1つはバラ2個。倍率は SKUマスタの構成数。
@@ -26,8 +26,8 @@ from dataclasses import dataclass, field
 from functools import reduce
 
 NEED_MONTHS = 1.5        # これ未満のSKUが1つでもあれば「在庫納品必要」
-TARGET_LO = 4.7          # 納品後のFBA在庫月数の目標幅（下限）
-TARGET_HI = 4.9          # 同（上限）
+TARGET_LO = 4.8          # 納品後のFBA在庫月数の目標幅（下限）。担当指定 2026-12-25
+TARGET_HI = 5.0          # 同（上限）
 ROUND_UNIT = 10          # 納品数の丸め単位（SKUの個数）
 
 NEED_LABEL = "🔴 在庫納品必要"
@@ -261,6 +261,9 @@ def allocate(p: Product, planned: int, *, lo: float = TARGET_LO,
             break
         s = max(cand, key=lambda x: x.months(x.ship))
         step = unit if (unit > 1 and s.ship % unit == 0 and s.ship >= unit) else 1
+        # 丸め単位で戻すと目標幅を割り込むSKUは1個ずつ戻す（幅内に留めるのを優先）
+        if step > 1 and s.months(s.ship) >= lo - 1e-9 and s.months(s.ship - step) < lo - 1e-9:
+            step = 1
         s.ship -= step
 
     shipped = spent()
